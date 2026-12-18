@@ -1,4 +1,4 @@
-name: Keep latest release and three builds per platform
+name: Keep latest release and clear temporary artifacts
 on:
   workflow_run:
     workflows: ["Android build check"]
@@ -21,12 +21,12 @@ permissions:
   contents: write
 jobs:
   cleanup:
-    if: github.repository_owner == 'sadique6571' && github.ref == 'refs/heads/main'
+    if: github.repository_owner == 'sadique6571' && (github.event_name == 'release' || github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
       # Never check out or execute code from the triggering run.
-      - name: Keep one published release and three artifact runs per platform
+      - name: Keep latest release per platform and remove completed build artifacts
         env:
           GH_TOKEN: ${{ github.token }}
           PREVIEW: ${{ inputs.preview }}
@@ -64,7 +64,7 @@ jobs:
           function releasePlatform(repo,r){
            const names=r.assets.map(a=>a.name).join(' ');
            const keys=[];
-           if(/\.apk\b/i.test(names))keys.push('android');
+           if(/\.(apk|aab)\b/i.test(names))keys.push('android');
            if(/\.exe\b/i.test(names))keys.push('windows');
            if(/\.deb\b|\.AppImage\b/i.test(names)||/^linux-/i.test(r.tag_name))keys.push('linux');
            if(keys.length>1)return null;
@@ -72,18 +72,6 @@ jobs:
            if(repo==='IPTV-VIDAA')return 'vidaa';
            if(repo==='IPTV-PC' && /win|setup/i.test(names))return 'windows';
            if(['IPTV','PersonalLauncherMobile','PersonalLauncher','DailyLedger','WebView'].includes(repo))return 'android';
-           return null;
-          }
-          function artifactPlatform(repo,a){
-           const name=a.name;
-           if(/^(windows-setup|ssh-signed-release|IPTV-Desktop-portable)$/.test(name))return 'windows';
-           if(/^linux-(packages|screenshots)$/.test(name))return 'linux';
-           if(/^(IPTV-(debug|release)|ui-mobile|ui-tv|DailyLedger-(APK|test-reports)|PersonalLauncher-apk|PersonalLauncherMobile-dev-\d+|panel-routing-results-\d+)$/.test(name))return 'android';
-           if(name==='vidaa-browser-screenshots')return 'vidaa';
-           if(/^(Midnight-Luxe-actual-screenshots|studio-editor-test-results|UrduTyper-.*-apk)$/.test(name))return 'android';
-           if(/apk|android|aab/i.test(name))return 'android';
-           if(/linux|\.deb$|appimage/i.test(name))return 'linux';
-           if(/windows|win-x64|win32|\.exe$/i.test(name))return 'windows';
            return null;
           }
           async function processRepo(repo){
@@ -104,20 +92,20 @@ jobs:
            }
            for(const a of artifacts){
             if(a.expired||!a.workflow_run)continue;
-            const k=artifactPlatform(repo,a);if(!k)continue;
+            const k='temporary';
             add('actions/'+k,a.workflow_run.id,Date.parse(a.created_at),a)
            }
            const plan=[];
            for(const [key,map] of groups){
             const builds=[...map.values()].sort((a,b)=>b.time-a.time||b.id-a.id);
             const rel=key.startsWith('releases/');
-            const limit=rel?1:3;
+            const limit=rel?1:0;
             const keep=builds.slice(0,limit),remove=builds.slice(limit);
             log(repo,key,'keep',keep.map(x=>x.items[0].tag_name||x.id).join(','),'remove',remove.length);
             for(const b of remove){
-              if(!rel && Date.now()-b.time<86400000){
+              if(!rel){
                 const run=await api(prefix+'actions/runs/'+b.id);
-                if(run.status!=='completed')continue;
+                if(run.status!=='completed'){log('Preserving active run',b.id);continue;}
               }
               for(const item of b.items)plan.push({path:prefix+(rel?'releases/':'actions/artifacts/')+item.id,bytes:item.size_in_bytes||0});
             }
