@@ -1,0 +1,135 @@
+name: Keep latest release and three builds per platform
+on:
+  workflow_run:
+    workflows: ["Android build check"]
+    types: [completed]
+  release:
+    types: [published]
+  schedule:
+    - cron: '27 3 * * 0'
+  workflow_dispatch:
+    inputs:
+      preview:
+        description: Preview only
+        type: boolean
+        default: true
+concurrency:
+  group: build-retention
+  cancel-in-progress: false
+permissions:
+  actions: write
+  contents: write
+jobs:
+  cleanup:
+    if: github.repository_owner == 'sadique6571' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      # Never check out or execute code from the triggering run.
+      - name: Keep one published release and three artifact runs per platform
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIEW: ${{ inputs.preview }}
+        run: |
+          node <<'NODE'
+          const [owner,repo]=process.env.GITHUB_REPOSITORY.split('/');
+          const token=process.env.GH_TOKEN;
+          const apply=process.env.PREVIEW!=='true';
+          const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+          const log=console.log;
+          async function api(path,method='GET'){
+           for(let attempt=0;attempt<5;attempt++){
+            let r;
+            try{r=await fetch('https://api.github.com/'+path,{method,headers:{Authorization:'Bearer '+token,Accept:'application/vnd.github+json','User-Agent':'BuildRetention'},signal:AbortSignal.timeout(30000),redirect:'error'})}
+            catch(e){if(attempt===4)throw e;await wait(3000);continue}
+            if(r.status===204||method==='DELETE'&&r.status===404)return;
+            if(r.ok)return r.json();
+            await r.text();
+            if(r.status===429||r.status===403||r.status>=500){
+              if(r.headers.get('x-ratelimit-remaining')==='0')throw Error('API limit');
+              log('retry',r.status,path);await wait(Math.max(5,Number(r.headers.get('retry-after'))||60)*1000);continue;
+            }
+            throw Error(path+' status '+r.status);
+           }
+           throw Error('retries exhausted '+path)
+          }
+          async function all(path,field){
+           const rows=[];
+           for(let page=1;;page++){
+            let x=await api(path+'?per_page=100&page='+page);if(field)x=x[field];
+            rows.push(...x);if(x.length<100)break;
+           }
+           return [...new Map(rows.map(x=>[x.id,x])).values()];
+          }
+          function releasePlatform(repo,r){
+           const names=r.assets.map(a=>a.name).join(' ');
+           const keys=[];
+           if(/\.apk\b/i.test(names))keys.push('android');
+           if(/\.exe\b/i.test(names))keys.push('windows');
+           if(/\.deb\b|\.AppImage\b/i.test(names)||/^linux-/i.test(r.tag_name))keys.push('linux');
+           if(keys.length>1)return null;
+           if(keys.length)return keys[0];
+           if(repo==='IPTV-VIDAA')return 'vidaa';
+           if(repo==='IPTV-PC' && /win|setup/i.test(names))return 'windows';
+           if(['IPTV','PersonalLauncherMobile','PersonalLauncher','DailyLedger','WebView'].includes(repo))return 'android';
+           return null;
+          }
+          function artifactPlatform(repo,a){
+           const name=a.name;
+           if(/^(windows-setup|ssh-signed-release|IPTV-Desktop-portable)$/.test(name))return 'windows';
+           if(/^linux-(packages|screenshots)$/.test(name))return 'linux';
+           if(/^(IPTV-(debug|release)|ui-mobile|ui-tv|DailyLedger-(APK|test-reports)|PersonalLauncher-apk|PersonalLauncherMobile-dev-\d+|panel-routing-results-\d+)$/.test(name))return 'android';
+           if(name==='vidaa-browser-screenshots')return 'vidaa';
+           if(/^(Midnight-Luxe-actual-screenshots|studio-editor-test-results|UrduTyper-.*-apk)$/.test(name))return 'android';
+           if(/apk|android|aab/i.test(name))return 'android';
+           if(/linux|\.deb$|appimage/i.test(name))return 'linux';
+           if(/windows|win-x64|win32|\.exe$/i.test(name))return 'windows';
+           return null;
+          }
+          async function processRepo(repo){
+           const prefix='repos/'+owner+'/'+repo+'/';
+           const releases=await all(prefix+'releases'), artifacts=await all(prefix+'actions/artifacts','artifacts');
+           const groups=new Map();
+           function add(group,id,time,obj){
+            if(!Number.isSafeInteger(id)||!Number.isSafeInteger(obj.id)||!Number.isFinite(time))throw Error('Invalid id/date');
+            if(!groups.has(group))groups.set(group,new Map());
+            const map=groups.get(group);
+            if(!map.has(id))map.set(id,{id,time,items:[]});
+            const build=map.get(id);build.time=Math.max(time,build.time);build.items.push(obj)
+           }
+           for(const x of releases){
+            if(x.draft||!x.published_at)continue;
+            const k=releasePlatform(repo,x);if(!k){log('unclassified',repo,x.tag_name);continue}
+            add('releases/'+k,x.id,Date.parse(x.published_at),x)
+           }
+           for(const a of artifacts){
+            if(a.expired||!a.workflow_run)continue;
+            const k=artifactPlatform(repo,a);if(!k)continue;
+            add('actions/'+k,a.workflow_run.id,Date.parse(a.created_at),a)
+           }
+           const plan=[];
+           for(const [key,map] of groups){
+            const builds=[...map.values()].sort((a,b)=>b.time-a.time||b.id-a.id);
+            const rel=key.startsWith('releases/');
+            const limit=rel?1:3;
+            const keep=builds.slice(0,limit),remove=builds.slice(limit);
+            log(repo,key,'keep',keep.map(x=>x.items[0].tag_name||x.id).join(','),'remove',remove.length);
+            for(const b of remove){
+              if(!rel && Date.now()-b.time<86400000){
+                const run=await api(prefix+'actions/runs/'+b.id);
+                if(run.status!=='completed')continue;
+              }
+              for(const item of b.items)plan.push({path:prefix+(rel?'releases/':'actions/artifacts/')+item.id,bytes:item.size_in_bytes||0});
+            }
+           }
+           log('Planned removals:',plan.length);
+           if(!apply)return;
+           let n=0,bytes=0;
+           for(const x of plan){
+            await api(x.path,'DELETE');await wait(1000);bytes+=x.bytes;
+            if(++n%50===0)log(repo,'deleted',n);
+           }
+           log(repo,'deleted',n,'artifact bytes',bytes);
+          }
+          processRepo(repo).catch(e=>{console.error(e.message);process.exitCode=1});
+          NODE
